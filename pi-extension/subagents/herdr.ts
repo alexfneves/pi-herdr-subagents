@@ -1,5 +1,6 @@
 import { execFile, execSync, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
+import { resolve as resolvePath } from "node:path";
 import { getEnvironmentConfig } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
@@ -174,7 +175,61 @@ function buildTabCreateArgs(name: string, cwd: string, workspaceId: string): str
   ];
 }
 
+type WorktreeEntry = { path?: unknown; is_linked_worktree?: unknown; open_workspace_id?: unknown };
+type PaneEntry = { pane_id?: unknown; agent?: unknown };
+
+// Local patch: when cwd is a linked git worktree that herdr knows, the subagent runs in that
+// worktree's own workspace instead of a tab of the caller's workspace. The worktree is opened if
+// it has no workspace yet, and the workspace's idle root shell pane is reused, so no empty pane is
+// left behind; closeOnDone then closes the pane and herdr drops the empty workspace. Returns null
+// for any other cwd (the caller falls back to a tab in its own workspace).
+function createWorktreeSurface(name: string, cwd: string): string | null {
+  const target = resolvePath(cwd);
+  let worktrees: WorktreeEntry[] = [];
+  let sourceCheckout = "";
+  try {
+    const parsed = parseHerdrJson(herdrExec(["worktree", "list", "--cwd", target])) as {
+      result?: { worktrees?: unknown; source?: { source_checkout_path?: unknown } };
+    } | null;
+    const list = parsed?.result?.worktrees;
+    worktrees = Array.isArray(list) ? (list as WorktreeEntry[]) : [];
+    const source = parsed?.result?.source?.source_checkout_path;
+    sourceCheckout = typeof source === "string" ? source : "";
+  } catch {
+    return null; // not a git repository herdr can see
+  }
+  const worktree = worktrees.find((w) => w.is_linked_worktree === true && w.path === target);
+  if (!worktree) return null;
+
+  const workspaceId = typeof worktree.open_workspace_id === "string" ? worktree.open_workspace_id : "";
+  if (!workspaceId) {
+    // herdr opens worktrees from the repository's main checkout, not from the worktree itself.
+    if (!sourceCheckout) return null;
+    const output = herdrExec(["worktree", "open", "--cwd", sourceCheckout, "--path", target, "--label", name, "--no-focus"]);
+    return extractHerdrRootPaneId(output, "worktree open");
+  }
+
+  const parsed = parseHerdrJson(herdrExec(["pane", "list", "--workspace", workspaceId])) as {
+    result?: { panes?: unknown };
+  } | null;
+  const panes = Array.isArray(parsed?.result?.panes) ? (parsed!.result!.panes as PaneEntry[]) : [];
+  const only = panes.length === 1 ? panes[0] : undefined;
+  if (only && !only.agent && typeof only.pane_id === "string") return only.pane_id;
+
+  // The workspace is busy: a new tab in it.
+  return extractHerdrRootPaneId(herdrExecNewSurface(buildTabCreateArgs(name, target, workspaceId)), "tab create");
+}
+
 export function createHerdrSurface(name: string, cwd = process.cwd()): string {
+  const worktreePane = createWorktreeSurface(name, cwd);
+  if (worktreePane) {
+    try {
+      herdrExec(["pane", "rename", worktreePane, name]);
+    } catch {
+      // Optional — pane label is cosmetic.
+    }
+    return worktreePane;
+  }
   const workspaceId = resolveHerdrWorkspaceId();
   const output = herdrExecNewSurface(buildTabCreateArgs(name, cwd, workspaceId));
   const paneId = extractHerdrRootPaneId(output, "tab create");
